@@ -2,13 +2,12 @@ import bisect
 import hashlib
 import json
 import random
-from collections.abc import Coroutine
 from pathlib import Path
 
 import discord
 from discord import Member
 from discord.ext import commands
-from discord.ext.commands import BadArgument, Cog, clean_content
+from discord.ext.commands import BadArgument, Cog
 from pydis_core.utils.logging import get_logger
 
 from bot.bot import Bot
@@ -40,9 +39,7 @@ class LoveCalculator(Cog):
           - name
           - nickname
 
-        Any two arguments will always yield the same result, regardless of the order of arguments:
-          Running .love @joe#6000 @chrisjl#2655 will always yield the same result.
-          Running .love @chrisjl#2655 @joe#6000 will yield the same result as before.
+        Any two arguments will always yield the same result, regardless of the order of arguments.
         """
         if (
             Roles.lovefest not in [role.id for role in who.roles]
@@ -57,33 +54,28 @@ class LoveCalculator(Cog):
         if whom is None:
             whom = ctx.author
 
-        def normalize(arg: Member) -> Coroutine:
-            # This has to be done manually to be applied to usernames
-            return clean_content(escape_markdown=True).convert(ctx, str(arg))
+        # --- Calculation ---
+        # Use IDs for stable love % regardless of nick/username changes
+        who_id, whom_id = sorted([str(arg.id) for arg in (who, whom)])
 
-        # Sort to ensure same result for same input, regardless of order
-        who, whom = sorted([await normalize(arg) for arg in (who, whom)])
-
-        # Hash inputs to guarantee consistent results (hashing algorithm choice arbitrary)
-        #
-        # hashlib is used over the builtin hash() to guarantee same result over multiple runtimes
-        m = hashlib.sha256(who.encode() + whom.encode())
-        # Mod 101 for [0, 100]
+        m = hashlib.sha256(who_id.encode() + whom_id.encode())
         love_percent = sum(m.digest()) % 101
 
-        # We need the -1 due to how bisect returns the point
-        # see the documentation for further detail
-        # https://docs.python.org/3/library/bisect.html#bisect.bisect
+        # --- Display ---
+        def display_name(member: Member) -> str:
+            return member.display_name  # prefers nickname, falls back to username
+
+        who_name, whom_name = (display_name(who), display_name(whom))
+
+        # Find appropriate love level text
         love_threshold = [threshold for threshold, _ in LOVE_DATA]
         index = bisect.bisect(love_threshold, love_percent) - 1
-        # We already have the nearest "fit" love level
-        # We only need the dict, so we can ditch the first element
         _, data = LOVE_DATA[index]
 
         status = random.choice(data["titles"])
         embed = discord.Embed(
             title=status,
-            description=f"{who} \N{HEAVY BLACK HEART} {whom} scored {love_percent}%!\n\u200b",
+            description=f"{who_name} \N{HEAVY BLACK HEART} {whom_name} scored {love_percent}%!\n\u200b",
             color=discord.Color.dark_magenta()
         )
         embed.add_field(
