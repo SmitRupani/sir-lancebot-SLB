@@ -3,19 +3,14 @@ from collections.abc import Callable
 
 import discord
 from discord.ext.commands import Cog, Context, check, group
+from discord.ui import Button, View
 
 from bot.bot import Bot
 from bot.constants import Emojis
-from bot.utils.pagination import LinePaginator
-
-CONFIRMATION_MESSAGE = (
-    "{opponent}, {requester} wants to play Tic-Tac-Toe against you."
-    f"\nReact to this message with {Emojis.confirmation} to accept or with {Emojis.decline} to decline."
-)
 
 
 def check_win(board: dict[int, str]) -> bool:
-    """Check from board, is any player won game."""
+    """Check if any player has won the game."""
     return any(
         (
             # Horizontal
@@ -34,50 +29,26 @@ def check_win(board: dict[int, str]) -> bool:
 
 
 class Player:
-    """Class that contains information about player and functions that interact with player."""
+    """Human player."""
 
     def __init__(self, user: discord.User, ctx: Context, symbol: str):
         self.user = user
         self.ctx = ctx
         self.symbol = symbol
 
-    async def get_move(self, board: dict[int, str], msg: discord.Message) -> tuple[bool, int | None]:
-        """
-        Get move from user.
-
-        Return is timeout reached and position of field what user will fill when timeout don't reach.
-        """
-        def check_for_move(r: discord.Reaction, u: discord.User) -> bool:
-            """Check does user who reacted is user who we want, message is board and emoji is in board values."""
-            return (
-                u.id == self.user.id
-                and msg.id == r.message.id
-                and r.emoji in board.values()
-                and r.emoji in Emojis.number_emojis.values()
-            )
-
-        try:
-            react, _ = await self.ctx.bot.wait_for("reaction_add", timeout=30.0, check=check_for_move)
-        except TimeoutError:
-            return True, None
-        else:
-            return False, list(Emojis.number_emojis.keys())[list(Emojis.number_emojis.values()).index(react.emoji)]
-
     def __str__(self) -> str:
-        """Return mention of user."""
         return self.user.mention
 
 
 class AI:
-    """Tic Tac Toe AI class for against computer gaming."""
+    """Simple Tic Tac Toe AI opponent."""
 
     def __init__(self, bot_user: discord.Member, symbol: str):
         self.user = bot_user
         self.symbol = symbol
 
-    @staticmethod
-    async def get_move(board: dict[int, str], _: discord.Message) -> tuple[bool, int]:
-        """Get move from AI. AI use Minimax strategy."""
+    async def get_move(self, board: dict[int, str]) -> int:
+        """Get move from AI using a simple blocking/winning strategy."""
         possible_moves = [i for i, emoji in board.items() if emoji in list(Emojis.number_emojis.values())]
 
         for symbol in (Emojis.o_square, Emojis.x_square):
@@ -85,41 +56,115 @@ class AI:
                 board_copy = board.copy()
                 board_copy[move] = symbol
                 if check_win(board_copy):
-                    return False, move
+                    return move
 
-        open_corners = [i for i in possible_moves if i in (1, 3, 7, 9)]
-        if len(open_corners) > 0:
-            return False, random.choice(open_corners)
+        corners = [i for i in possible_moves if i in (1, 3, 7, 9)]
+        if corners:
+            return random.choice(corners)
 
         if 5 in possible_moves:
-            return False, 5
+            return 5
 
-        open_edges = [i for i in possible_moves if i in (2, 4, 6, 8)]
-        return False, random.choice(open_edges)
+        edges = [i for i in possible_moves if i in (2, 4, 6, 8)]
+        return random.choice(edges)
 
     def __str__(self) -> str:
-        """Return mention of @Sir Lancebot."""
         return self.user.mention
 
 
-class Game:
-    """Class that contains information and functions about Tic Tac Toe game."""
+class TicTacToeView(View):
+    def __init__(self, game: "Game"):
+        super().__init__(timeout=60)
+        self.game = game
+        self.update_buttons()
 
+    def update_buttons(self):
+        self.clear_items()
+        for row in range(3):
+            for col in range(3):
+                idx = row * 3 + col + 1
+                label = self.game.board[idx]
+                disabled = label in (Emojis.x_square, Emojis.o_square) or self.game.over
+
+                button = Button(
+                    style=discord.ButtonStyle.secondary,
+                    label=" " if label in Emojis.number_emojis.values() else label,
+                    custom_id=str(idx),
+                    disabled=disabled,
+                    row=row
+                )
+
+            async def button_callback(interaction: discord.Interaction, idx=idx):
+                await self.interaction_handler(interaction)
+
+            button.callback = button_callback
+            self.add_item(button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.game.over:
+            await interaction.response.send_message("The game is over.", ephemeral=True)
+            return False
+        if isinstance(self.game.current, Player) and interaction.user.id != self.game.current.user.id:
+            await interaction.response.send_message("It's not your turn!", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        self.game.over = True
+        self.game.canceled = True
+        if self.game.message:
+            await self.game.message.edit(content="⏰ Game timed out!", view=None)
+
+    async def interaction_handler(self, interaction: discord.Interaction):
+        pos = int(interaction.data["custom_id"])
+        self.game.board[pos] = self.game.current.symbol
+        self.update_buttons()
+
+        embed = discord.Embed(description=self.game.format_board())
+        await interaction.response.edit_message(embed=embed, view=self)
+
+        if check_win(self.game.board):
+            self.game.winner, self.game.loser = self.game.current, self.game.next
+            self.game.over = True
+            await self.game.ctx.send(f":tada: {self.game.current} won this game! :tada:")
+            self.stop()
+            return
+
+        # Switch turns
+        self.game.current, self.game.next = self.game.next, self.game.current
+
+        # AI move
+        if isinstance(self.game.current, AI):
+            ai_move = await self.game.current.get_move(self.game.board)
+            self.game.board[ai_move] = self.game.current.symbol
+            self.update_buttons()
+
+            embed = discord.Embed(description=self.game.format_board())
+            await self.game.message.edit(embed=embed, view=self)
+
+            if check_win(self.game.board):
+                self.game.winner, self.game.loser = self.game.current, self.game.next
+                self.game.over = True
+                await self.game.ctx.send(f":tada: {self.game.current} won this game! :tada:")
+                self.stop()
+                return
+
+            self.game.current, self.game.next = self.game.next, self.game.current
+
+        # Draw check
+        if all(v in (Emojis.x_square, Emojis.o_square) for v in self.game.board.values()):
+            self.game.draw = True
+            self.game.over = True
+            await self.game.ctx.send("It's a DRAW!")
+            self.stop()
+
+
+class Game:
     def __init__(self, players: list[Player | AI], ctx: Context):
         self.players = players
         self.ctx = ctx
         self.channel = ctx.channel
-        self.board = {
-            1: Emojis.number_emojis[1],
-            2: Emojis.number_emojis[2],
-            3: Emojis.number_emojis[3],
-            4: Emojis.number_emojis[4],
-            5: Emojis.number_emojis[5],
-            6: Emojis.number_emojis[6],
-            7: Emojis.number_emojis[7],
-            8: Emojis.number_emojis[8],
-            9: Emojis.number_emojis[9]
-        }
+        self.board = {i: Emojis.number_emojis[i] for i in range(1, 10)}
 
         self.current = self.players[0]
         self.next = self.players[1]
@@ -129,106 +174,22 @@ class Game:
         self.over = False
         self.canceled = False
         self.draw = False
-
-    async def get_confirmation(self) -> tuple[bool, str | None]:
-        """
-        Ask does user want to play TicTacToe against requester. First player is always requester.
-
-        This return tuple that have:
-        - first element boolean (is game accepted?)
-        - (optional, only when first element is False, otherwise None) reason for declining.
-        """
-        confirm_message = await self.ctx.send(
-            CONFIRMATION_MESSAGE.format(
-                opponent=self.players[1].user.mention,
-                requester=self.players[0].user.mention
-            )
-        )
-        await confirm_message.add_reaction(Emojis.confirmation)
-        await confirm_message.add_reaction(Emojis.decline)
-
-        def confirm_check(reaction: discord.Reaction, user: discord.User) -> bool:
-            """Check is user who reacted from who this was requested, message is confirmation and emoji is valid."""
-            return (
-                reaction.emoji in (Emojis.confirmation, Emojis.decline)
-                and reaction.message.id == confirm_message.id
-                and user == self.players[1].user
-            )
-
-        try:
-            reaction, _ = await self.ctx.bot.wait_for(
-                "reaction_add",
-                timeout=60.0,
-                check=confirm_check
-            )
-        except TimeoutError:
-            self.over = True
-            self.canceled = True
-            await confirm_message.delete()
-            return False, "Running out of time... Cancelled game."
-
-        await confirm_message.delete()
-        if reaction.emoji == Emojis.confirmation:
-            return True, None
-
-        self.over = True
-        self.canceled = True
-        return False, "User declined"
-
-    @staticmethod
-    async def add_reactions(msg: discord.Message) -> None:
-        """Add number emojis to message."""
-        for nr in Emojis.number_emojis.values():
-            await msg.add_reaction(nr)
+        self.message: discord.Message | None = None
 
     def format_board(self) -> str:
-        """Get formatted tic-tac-toe board for message."""
         board = list(self.board.values())
         return "\n".join(
             f"{board[line]} {board[line + 1]} {board[line + 2]}"
             for line in range(0, len(board), 3)
         )
 
-    async def play(self) -> None:
-        """Start and handle game."""
+    async def play(self):
         await self.ctx.send("It's time for the game! Let's begin.")
-        board = await self.ctx.send(
-            embed=discord.Embed(description=self.format_board())
-        )
-        await self.add_reactions(board)
+        view = TicTacToeView(self)
+        embed = discord.Embed(description=self.format_board())
+        self.message = await self.ctx.send(embed=embed, view=view)
+        view.game.message = self.message
 
-        for _ in range(9):
-            if isinstance(self.current, Player):
-                announce = await self.ctx.send(
-                    f"{self.current.user.mention}, it's your turn! "
-                    "React with an emoji to take your go."
-                )
-            timeout, pos = await self.current.get_move(self.board, board)
-            if isinstance(self.current, Player):
-                await announce.delete()
-            if timeout:
-                await self.ctx.send(f"{self.current.user.mention} ran out of time. Canceling game.")
-                self.over = True
-                self.canceled = True
-                return
-            self.board[pos] = self.current.symbol
-            await board.edit(
-                embed=discord.Embed(description=self.format_board())
-            )
-            await board.clear_reaction(Emojis.number_emojis[pos])
-            if check_win(self.board):
-                self.winner = self.current
-                self.loser = self.next
-                await self.ctx.send(
-                    f":tada: {self.current} won this game! :tada:"
-                )
-                await board.clear_reactions()
-                break
-            self.current, self.next = self.next, self.current
-        if not self.winner:
-            self.draw = True
-            await self.ctx.send("It's a DRAW!")
-        self.over = True
 
 
 def is_channel_free() -> Callable:
